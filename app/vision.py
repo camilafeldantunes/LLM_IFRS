@@ -1,18 +1,15 @@
-import base64
 import io
 import json
 from PIL import Image
-from openai import OpenAI
+from ollama import Client
 
-from config import OPENAI_API_KEY, VISION_MODEL, CATEGORIAS_RESIDUOS
+from config import OLLAMA_URL, OLLAMA_TIMEOUT, VISION_MODEL, CATEGORIAS_RESIDUOS
 
-client = OpenAI(api_key=OPENAI_API_KEY)
+client = Client(host=OLLAMA_URL, timeout=OLLAMA_TIMEOUT)
 
-# Tamanho máximo (lado maior) da imagem enviada ao modelo. Fotos de celular
-# costumam vir em 3000-4000px, o que aumenta MUITO o custo em tokens no
-# GPT-4o sem melhorar a classificação de um objeto de descarte.
-MAX_DIMENSAO = 1024
-QUALIDADE_JPEG = 80
+# Imagens menores = inferência local bem mais rápida e menos memória.
+MAX_DIMENSAO = 896
+QUALIDADE_JPEG = 85
 
 CLASSIFICATION_PROMPT = f"""
 Você é um classificador especializado em resíduos sólidos. Analise a imagem enviada e identifique
@@ -31,70 +28,45 @@ Responda ESTRITAMENTE em formato JSON com as seguintes chaves:
 """
 
 
-def _redimensionar_imagem(image_bytes: bytes) -> tuple[bytes, str]:
-    """
-    Reduz a imagem para no máximo MAX_DIMENSAO no lado maior e recomprime
-    como JPEG, para diminuir o custo em tokens da API de visão. Retorna os
-    bytes já processados e o novo media_type.
-    """
+def _redimensionar_imagem(image_bytes: bytes) -> bytes:
+    """Reduz a imagem (lado maior <= MAX_DIMENSAO) e recomprime como JPEG."""
     try:
-        imagem = Image.open(io.BytesIO(image_bytes))
-        imagem = imagem.convert("RGB")  # remove canal alpha/CMYK, garante JPEG válido
+        imagem = Image.open(io.BytesIO(image_bytes)).convert("RGB")
 
         largura, altura = imagem.size
         maior_lado = max(largura, altura)
         if maior_lado > MAX_DIMENSAO:
             escala = MAX_DIMENSAO / maior_lado
-            nova_largura = int(largura * escala)
-            nova_altura = int(altura * escala)
-            imagem = imagem.resize((nova_largura, nova_altura), Image.LANCZOS)
+            imagem = imagem.resize(
+                (int(largura * escala), int(altura * escala)), Image.LANCZOS
+            )
 
         buffer = io.BytesIO()
         imagem.save(buffer, format="JPEG", quality=QUALIDADE_JPEG, optimize=True)
-        return buffer.getvalue(), "image/jpeg"
+        return buffer.getvalue()
     except Exception:
-        # Se por algum motivo não der pra processar (formato estranho etc.),
-        # manda a imagem original em vez de quebrar a classificação.
-        return image_bytes, "image/jpeg"
-
-
-def _image_to_base64(image_bytes: bytes) -> str:
-    return base64.b64encode(image_bytes).decode("utf-8")
+        return image_bytes
 
 
 def classify_image(image_bytes: bytes, media_type: str = "image/jpeg") -> dict:
-    """
-    Recebe os bytes de uma imagem e retorna a classificação estruturada.
-    """
-    image_bytes, media_type = _redimensionar_imagem(image_bytes)
-    image_b64 = _image_to_base64(image_bytes)
+    """Recebe os bytes de uma imagem e retorna a classificação estruturada."""
+    image_bytes = _redimensionar_imagem(image_bytes)
 
     try:
-        response = client.chat.completions.create(
+        response = client.chat(
             model=VISION_MODEL,
-            max_tokens=500,
-            response_format={"type": "json_object"},
+            format="json",
+            options={"temperature": 0, "num_predict": 500},
             messages=[
                 {
                     "role": "user",
-                    "content": [
-                        {"type": "text", "text": CLASSIFICATION_PROMPT},
-                        {
-                            "type": "image_url",
-                            "image_url": {
-                                "url": f"data:{media_type};base64,{image_b64}",
-                                # "low" mantém custo fixo e baixo (~85 tokens);
-                                # suficiente para reconhecer o objeto principal
-                                # de uma foto já redimensionada.
-                                "detail": "low",
-                            },
-                        },
-                    ],
+                    "content": CLASSIFICATION_PROMPT,
+                    "images": [image_bytes],
                 }
             ],
         )
 
-        raw_text = response.choices[0].message.content.strip()
+        raw_text = response["message"]["content"].strip()
         return json.loads(raw_text)
 
     except Exception as e:

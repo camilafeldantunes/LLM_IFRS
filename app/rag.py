@@ -1,13 +1,14 @@
 from haystack import Pipeline
-from haystack.components.builders import PromptBuilder
-from haystack.components.embedders import OpenAITextEmbedder
-from haystack.components.generators.chat import OpenAIChatGenerator
-from haystack.utils import Secret
+from haystack.components.builders import ChatPromptBuilder
+from haystack.dataclasses import ChatMessage
+from haystack_integrations.components.embedders.ollama import OllamaTextEmbedder
+from haystack_integrations.components.generators.ollama import OllamaChatGenerator
 from haystack_integrations.components.retrievers.chroma import ChromaEmbeddingRetriever
 from haystack_integrations.document_stores.chroma import ChromaDocumentStore
 
 from config import (
-    OPENAI_API_KEY,
+    OLLAMA_URL,
+    OLLAMA_TIMEOUT,
     TEXT_MODEL,
     CHROMA_DIR,
     COLLECTION_NAME,
@@ -24,6 +25,7 @@ document_store = ChromaDocumentStore(
 template_prompt = """
 Você é um especialista em gestão de resíduos sólidos e descarte sustentável. 
 Sua missão é instruir o usuário sobre como descartar itens de forma correta, prática e segura.
+Responda sempre em português do Brasil.
 
 CATEGORIAS OFICIAIS PERMITIDAS:
 {{ categorias }}
@@ -68,26 +70,30 @@ Resposta:
 def criar_rag_pipeline():
     rag_pipeline = Pipeline()
 
-    rag_pipeline.add_component("text_embedder", OpenAITextEmbedder(
-        api_key=Secret.from_token(OPENAI_API_KEY),
-        model=EMBEDDING_MODEL
+    rag_pipeline.add_component("text_embedder", OllamaTextEmbedder(
+        model=EMBEDDING_MODEL,
+        url=OLLAMA_URL,
+        timeout=OLLAMA_TIMEOUT,
     ))
     rag_pipeline.add_component("retriever", ChromaEmbeddingRetriever(
         document_store=document_store,
         top_k=TOP_K
     ))
-    rag_pipeline.add_component("prompt_builder", PromptBuilder(template=template_prompt))
-    # Usamos OpenAIGenerator (não o Chat) porque o PromptBuilder entrega uma
-    # string de prompt pronta, e não uma lista de ChatMessage.
-    rag_pipeline.add_component("llm", OpenAIChatGenerator(
-        api_key=Secret.from_token(OPENAI_API_KEY),
-        model=TEXT_MODEL
+    # ChatPromptBuilder renderiza o template Jinja e entrega list[ChatMessage],
+    # que é o que o OllamaChatGenerator espera em "messages".
+    rag_pipeline.add_component("prompt_builder", ChatPromptBuilder(
+        template=[ChatMessage.from_user(template_prompt)],
+        required_variables=["pergunta"],
+    ))
+    rag_pipeline.add_component("llm", OllamaChatGenerator(
+        model=TEXT_MODEL,
+        url=OLLAMA_URL,
+        timeout=OLLAMA_TIMEOUT,
+        generation_kwargs={"temperature": 0.2, "num_ctx": 4096},
     ))
 
     rag_pipeline.connect("text_embedder.embedding", "retriever.query_embedding")
     rag_pipeline.connect("retriever.documents", "prompt_builder.documents")
-    # Em versões recentes do haystack-ai, o input do gerador se chama
-    # "messages" (aceita list[ChatMessage] OU str), não mais "prompt".
     rag_pipeline.connect("prompt_builder.prompt", "llm.messages")
 
     return rag_pipeline
@@ -115,20 +121,15 @@ def responder(pergunta: str, classificacao_visao: dict | None = None) -> dict:
                 "categorias": ", ".join(CATEGORIAS_RESIDUOS)
             }
         },
-        # O retriever não é "folha" do pipeline (sua saída alimenta o
-        # prompt_builder), então por padrão o Haystack não devolveria os
-        # documentos recuperados. Isso precisa ser pedido explicitamente.
         include_outputs_from={"retriever"}
     )
 
     resposta_bruta = resultado["llm"]["replies"][0]
-    # Em algumas versões do haystack-ai o gerador devolve objetos ChatMessage
-    # em vez de string pura, mesmo no OpenAIGenerator "não-chat".
     resposta_texto = resposta_bruta.text if hasattr(resposta_bruta, "text") else str(resposta_bruta)
     documentos_recuperados = resultado["retriever"]["documents"]
     fontes = list({doc.meta.get("fonte", "desconhecida") for doc in documentos_recuperados})
 
     return {
-        "resposta": resposta_texto,
+        "resposta": resposta_texto.strip(),
         "fontes": fontes
     }
